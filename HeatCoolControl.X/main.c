@@ -24,6 +24,9 @@
 #define OUTPUT_OFF   0
 #define PIN_AS_OUTPUT 0
 
+#define DIGIT_SELECT_PINS_MASK       0x38
+#define DIGIT_SELECT_INACTIVE_LEVEL  0x00
+
 #define ANALOG_INPUT_PINS_MASK  0x07
 #define COMPARATORS_OFF         0x07
 #define ADCON1_AN0_TO_AN2_ANALOG 0x0C
@@ -41,6 +44,30 @@
 #define COOLING_FULL_SCALE_PERCENT   100U
 #define TEMPERATURE_FULL_SCALE_X10   5000U
 
+#define LCD_DATA_LAT     LATD
+#define LCD_DATA_TRIS    TRISD
+#define LCD_ENABLE_LAT   LATEbits.LATE1
+#define LCD_RS_LAT       LATEbits.LATE2
+#define LCD_CONTROL_TRIS_MASK  0x16
+
+#define LCD_RS_COMMAND   0
+#define LCD_RS_DATA      1
+
+#define LCD_CMD_FUNCTION_8BIT_2LINE  0x38
+#define LCD_CMD_DISPLAY_OFF          0x08
+#define LCD_CMD_DISPLAY_ON           0x0C
+#define LCD_CMD_ENTRY_INCREMENT      0x06
+#define LCD_CMD_CLEAR                0x01
+#define LCD_CMD_SET_DDRAM            0x80
+
+#define LCD_ROW0_OFFSET  0x00
+#define LCD_ROW1_OFFSET  0x40
+#define LCD_ROW2_OFFSET  0x10
+#define LCD_ROW3_OFFSET  0x50
+
+#define DISPLAY_BLANK_MS    80
+#define DISPLAY_VISIBLE_MS  250
+
 volatile unsigned int raw_set_point;
 volatile unsigned int raw_cooling;
 volatile unsigned int raw_temperature;
@@ -51,12 +78,16 @@ volatile unsigned int room_temperature_x10;
 static void initialize_outputs(void)
 {
     CCP1CON = 0x00;
-
     HEATER_LAT = OUTPUT_OFF;
     COOLER_LAT = OUTPUT_OFF;
-
     HEATER_TRIS = PIN_AS_OUTPUT;
     COOLER_TRIS = PIN_AS_OUTPUT;
+}
+
+static void initialize_digit_selects(void)
+{
+    LATA = (unsigned char)((LATA & ~DIGIT_SELECT_PINS_MASK) | DIGIT_SELECT_INACTIVE_LEVEL);
+    TRISA = TRISA & (unsigned char)~DIGIT_SELECT_PINS_MASK;
 }
 
 static void initialize_adc(void)
@@ -85,10 +116,119 @@ static unsigned int scale_adc_result(unsigned int raw, unsigned int full_scale)
     return (unsigned int)(((unsigned long)raw * full_scale + ADC_MAX_COUNT / 2) / ADC_MAX_COUNT);
 }
 
+static void lcd_send_byte(unsigned char register_select, unsigned char value)
+{
+    LCD_RS_LAT = register_select;
+    LCD_DATA_LAT = value;
+    LCD_ENABLE_LAT = 1;
+    __delay_us(2);
+    LCD_ENABLE_LAT = 0;
+    LCD_DATA_LAT = 0x00;
+    __delay_us(50);
+}
+
+static void lcd_write_command(unsigned char command)
+{
+    lcd_send_byte(LCD_RS_COMMAND, command);
+}
+
+static void lcd_write_char(char character)
+{
+    lcd_send_byte(LCD_RS_DATA, (unsigned char)character);
+}
+
+static void lcd_write_string(const char *text)
+{
+    while (*text != '\0')
+    {
+        lcd_write_char(*text);
+        text++;
+    }
+}
+
+static void lcd_set_cursor(unsigned char row, unsigned char column)
+{
+    static const unsigned char row_offsets[4] =
+    {
+        LCD_ROW0_OFFSET, LCD_ROW1_OFFSET, LCD_ROW2_OFFSET, LCD_ROW3_OFFSET
+    };
+
+    lcd_write_command((unsigned char)(LCD_CMD_SET_DDRAM | (row_offsets[row] + column)));
+}
+
+static void lcd_clear(void)
+{
+    lcd_write_command(LCD_CMD_CLEAR);
+    __delay_ms(2);
+}
+
+static void initialize_lcd(void)
+{
+    LCD_ENABLE_LAT = 0;
+    LCD_RS_LAT = LCD_RS_COMMAND;
+    LCD_DATA_LAT = 0x00;
+    TRISE = TRISE & (unsigned char)~LCD_CONTROL_TRIS_MASK;
+    LCD_DATA_TRIS = 0x00;
+
+    __delay_ms(40);
+    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
+    __delay_ms(5);
+    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
+    __delay_ms(1);
+    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
+    __delay_ms(1);
+    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
+    lcd_write_command(LCD_CMD_DISPLAY_OFF);
+    lcd_clear();
+    lcd_write_command(LCD_CMD_ENTRY_INCREMENT);
+    lcd_write_command(LCD_CMD_DISPLAY_ON);
+}
+
+static void lcd_write_tenths(unsigned int value_x10)
+{
+    unsigned int whole = value_x10 / 10;
+
+    lcd_write_char(' ');
+    lcd_write_char(whole >= 100 ? (char)('0' + whole / 100) : ' ');
+    lcd_write_char(whole >= 10 ? (char)('0' + (whole / 10) % 10) : ' ');
+    lcd_write_char((char)('0' + whole % 10));
+    lcd_write_char('.');
+    lcd_write_char((char)('0' + value_x10 % 10));
+}
+
+static char status_character(unsigned char output_level)
+{
+    return output_level ? 'Y' : 'N';
+}
+
+static void update_display(unsigned int room_x10, unsigned int set_x10)
+{
+    lcd_set_cursor(0, 0);
+    lcd_write_string("RT:");
+    lcd_write_tenths(room_x10);
+    lcd_write_string("C   H C");
+
+    lcd_set_cursor(1, 0);
+    lcd_write_string("SP:");
+    lcd_write_tenths(set_x10);
+    lcd_write_string("C   ");
+    lcd_write_char(status_character(HEATER_LAT));
+    lcd_write_char(' ');
+    lcd_write_char(status_character(COOLER_LAT));
+
+    lcd_set_cursor(2, 0);
+    lcd_write_string("HS : 0          ");
+
+    lcd_set_cursor(3, 0);
+    lcd_write_string("MD: OFF         ");
+}
+
 void main(void)
 {
     initialize_outputs();
+    initialize_digit_selects();
     initialize_adc();
+    initialize_lcd();
 
     while (1)
     {
@@ -99,5 +239,10 @@ void main(void)
         set_point_x10 = scale_adc_result(raw_set_point, SET_POINT_FULL_SCALE_X10);
         cooling_percent = scale_adc_result(raw_cooling, COOLING_FULL_SCALE_PERCENT);
         room_temperature_x10 = scale_adc_result(raw_temperature, TEMPERATURE_FULL_SCALE_X10);
+
+        lcd_clear();
+        __delay_ms(DISPLAY_BLANK_MS);
+        update_display(room_temperature_x10, set_point_x10);
+        __delay_ms(DISPLAY_VISIBLE_MS);
     }
 }
