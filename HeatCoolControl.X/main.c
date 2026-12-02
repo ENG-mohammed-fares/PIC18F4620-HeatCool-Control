@@ -33,6 +33,11 @@
 #define PWM_LOW_BITS_MASK        0x03
 #define PWM_LOW_BITS_SHIFT       4
 
+#define TIMER3_T3CON_STOPPED     0xA0
+#define TIMER3_T3CON_RUNNING     0xA1
+#define TIMER3_PRELOAD_HIGH      0x3C
+#define TIMER3_PRELOAD_LOW       0xB0
+
 #define DIGIT_SELECT_PINS_MASK       0x38
 #define DIGIT_SELECT_INACTIVE_LEVEL  0x00
 
@@ -102,6 +107,7 @@ volatile unsigned int room_temperature_x10;
 volatile unsigned char applied_cooling_percent;
 volatile unsigned char hysteresis_setting;
 volatile unsigned char operating_mode;
+volatile unsigned char heater_toggle_enable;
 
 static unsigned char int0_release_count;
 static unsigned char int2_release_count;
@@ -133,6 +139,17 @@ void __interrupt() interrupt_handler(void)
         else
         {
             operating_mode++;
+        }
+    }
+
+    if (PIE2bits.TMR3IE && PIR2bits.TMR3IF)
+    {
+        TMR3H = TIMER3_PRELOAD_HIGH;
+        TMR3L = TIMER3_PRELOAD_LOW;
+        PIR2bits.TMR3IF = 0;
+        if (heater_toggle_enable && operating_mode == MODE_AUTO_COOL)
+        {
+            HEATER_LAT = !HEATER_LAT;
         }
     }
 }
@@ -195,6 +212,39 @@ static void initialize_pwm(void)
     PIR1bits.TMR2IF = 0;
 
     COOLER_TRIS = PIN_AS_OUTPUT;
+}
+
+static void initialize_timer3(void)
+{
+    heater_toggle_enable = 0;
+
+    PIE2bits.TMR3IE = 0;
+    T3CON = TIMER3_T3CON_STOPPED;
+    TMR3H = TIMER3_PRELOAD_HIGH;
+    TMR3L = TIMER3_PRELOAD_LOW;
+    PIR2bits.TMR3IF = 0;
+}
+
+static void enable_timer3(void)
+{
+    TMR3H = TIMER3_PRELOAD_HIGH;
+    TMR3L = TIMER3_PRELOAD_LOW;
+    PIR2bits.TMR3IF = 0;
+    PIE2bits.TMR3IE = 1;
+    T3CON = TIMER3_T3CON_RUNNING;
+}
+
+static void apply_heater_gate(unsigned char requested)
+{
+    if (requested)
+    {
+        heater_toggle_enable = 1;
+    }
+    else
+    {
+        heater_toggle_enable = 0;
+        HEATER_LAT = OUTPUT_OFF;
+    }
 }
 
 static void initialize_buttons(void)
@@ -420,8 +470,10 @@ void main(void)
     initialize_digit_selects();
     initialize_adc();
     initialize_pwm();
+    initialize_timer3();
     initialize_buttons();
     initialize_lcd();
+    enable_timer3();
     enable_button_interrupts();
 
     while (1)
@@ -433,6 +485,8 @@ void main(void)
         set_point_x10 = scale_adc_result(raw_set_point, SET_POINT_FULL_SCALE_X10);
         cooling_percent = scale_adc_result(raw_cooling, COOLING_FULL_SCALE_PERCENT);
         room_temperature_x10 = scale_adc_result(raw_temperature, TEMPERATURE_FULL_SCALE_X10);
+
+        apply_heater_gate(0);
 
         lcd_clear();
         wait_with_button_service(DISPLAY_BLANK_SLICES);
