@@ -23,6 +23,15 @@
 
 #define OUTPUT_OFF   0
 #define PIN_AS_OUTPUT 0
+#define PIN_AS_INPUT  1
+
+#define PWM_PR2_VALUE            249
+#define PWM_T2CON_RUN            0x05
+#define PWM_CCP1CON_MODE         0x0C
+#define PWM_COUNTS_PER_PERCENT   10U
+#define PWM_MAX_PERCENT          100U
+#define PWM_LOW_BITS_MASK        0x03
+#define PWM_LOW_BITS_SHIFT       4
 
 #define DIGIT_SELECT_PINS_MASK       0x38
 #define DIGIT_SELECT_INACTIVE_LEVEL  0x00
@@ -74,14 +83,13 @@ volatile unsigned int raw_temperature;
 volatile unsigned int set_point_x10;
 volatile unsigned int cooling_percent;
 volatile unsigned int room_temperature_x10;
+volatile unsigned char applied_cooling_percent;
 
 static void initialize_outputs(void)
 {
-    CCP1CON = 0x00;
-    HEATER_LAT = OUTPUT_OFF;
     COOLER_LAT = OUTPUT_OFF;
+    HEATER_LAT = OUTPUT_OFF;
     HEATER_TRIS = PIN_AS_OUTPUT;
-    COOLER_TRIS = PIN_AS_OUTPUT;
 }
 
 static void initialize_digit_selects(void)
@@ -97,6 +105,44 @@ static void initialize_adc(void)
     ADCON1 = ADCON1_AN0_TO_AN2_ANALOG;
     ADCON2 = ADCON2_RIGHT_16TAD_FOSC8;
     ADCON0 = ADCON0_ADON_MASK;
+}
+
+static void set_cooling_duty(unsigned int percent)
+{
+    unsigned int duty_counts;
+
+    if (percent > PWM_MAX_PERCENT)
+    {
+        percent = PWM_MAX_PERCENT;
+    }
+
+    duty_counts = percent * PWM_COUNTS_PER_PERCENT;
+    CCPR1L = (unsigned char)(duty_counts >> 2);
+    CCP1CON = (unsigned char)(PWM_CCP1CON_MODE |
+                              ((duty_counts & PWM_LOW_BITS_MASK) << PWM_LOW_BITS_SHIFT));
+    applied_cooling_percent = (unsigned char)percent;
+}
+
+static void initialize_pwm(void)
+{
+    COOLER_TRIS = PIN_AS_INPUT;
+    COOLER_LAT = OUTPUT_OFF;
+
+    T2CON = 0x00;
+    PR2 = PWM_PR2_VALUE;
+    TMR2 = 0;
+    PIR1bits.TMR2IF = 0;
+    PIE1bits.TMR2IE = 0;
+
+    set_cooling_duty(0);
+    T2CON = PWM_T2CON_RUN;
+
+    while (!PIR1bits.TMR2IF)
+    {
+    }
+    PIR1bits.TMR2IF = 0;
+
+    COOLER_TRIS = PIN_AS_OUTPUT;
 }
 
 static unsigned int read_adc_channel(unsigned char channel)
@@ -214,7 +260,7 @@ static void update_display(unsigned int room_x10, unsigned int set_x10)
     lcd_write_string("C   ");
     lcd_write_char(status_character(HEATER_LAT));
     lcd_write_char(' ');
-    lcd_write_char(status_character(COOLER_LAT));
+    lcd_write_char(status_character(applied_cooling_percent > 0));
 
     lcd_set_cursor(2, 0);
     lcd_write_string("HS : 0          ");
@@ -228,6 +274,7 @@ void main(void)
     initialize_outputs();
     initialize_digit_selects();
     initialize_adc();
+    initialize_pwm();
     initialize_lcd();
 
     while (1)
