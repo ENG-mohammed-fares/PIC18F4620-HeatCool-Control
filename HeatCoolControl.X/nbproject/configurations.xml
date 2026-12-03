@@ -19,7 +19,6 @@
     </logicalFolder>
   </logicalFolder>
   <sourceRootList>
-    <Elem>../../Downloads</Elem>
   </sourceRootList>
   <projectmakefile>Makefile</projectmakefile>
   <confs>
