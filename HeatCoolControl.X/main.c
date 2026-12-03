@@ -1,602 +1,369 @@
 #include <xc.h>
+#include <stdint.h>
+#include "lcd_x8.h"
+#include "my_adc.h"
+#include "my_ser.h"
+
+#define MODE_OFF 0u
+#define MODE_HEAT 1u
+#define MODE_COOL 2u
+#define MODE_AUTO 3u
+#define BUTTON_RELEASE_SAMPLES 30u
 
 #pragma config OSC = XT
 #pragma config FCMEN = OFF
 #pragma config IESO = OFF
-#pragma config PWRT = OFF
+#pragma config PWRT = ON
 #pragma config BOREN = OFF
 #pragma config WDT = OFF
-#pragma config PBADEN = OFF
-#pragma config CCP2MX = PORTC
-#pragma config LPT1OSC = OFF
 #pragma config MCLRE = ON
+#pragma config PBADEN = OFF
 #pragma config LVP = OFF
-#pragma config STVREN = ON
 #pragma config XINST = OFF
+#pragma config STVREN = ON
 
-#define _XTAL_FREQ 4000000UL
+volatile uint8_t mode = MODE_OFF;
+volatile uint8_t hysteresis = 0u;
+volatile uint8_t auto_heat = 0u;
 
-#define HEATER_LAT   LATCbits.LATC5
-#define HEATER_TRIS  TRISCbits.TRISC5
-#define COOLER_LAT   LATCbits.LATC2
-#define COOLER_TRIS  TRISCbits.TRISC2
+static uint16_t requested_duty(uint8_t selected_mode, uint16_t sp,
+                               uint16_t room, uint16_t manual,
+                               uint8_t hs, uint16_t previous) {
+    int16_t error = (int16_t)((int16_t)room * 5 - (int16_t)sp);
+    uint32_t duty;
 
-#define OUTPUT_OFF   0
-#define OUTPUT_ON    1
-#define PIN_AS_OUTPUT 0
-#define PIN_AS_INPUT  1
+    if (selected_mode == MODE_COOL) {
+        return (uint16_t)(((uint32_t)manual * 1000u + 511u) / 1023u);
+    }
 
-#define PWM_PR2_VALUE            249
-#define PWM_T2CON_RUN            0x05
-#define PWM_CCP1CON_MODE         0x0C
-#define PWM_COUNTS_PER_PERCENT   10U
-#define PWM_MAX_PERCENT          100U
-#define PWM_LOW_BITS_MASK        0x03
-#define PWM_LOW_BITS_SHIFT       4
+    if (selected_mode != MODE_AUTO) {
+        return 0u;
+    }
 
-#define TIMER3_T3CON_STOPPED     0xA0
-#define TIMER3_T3CON_RUNNING     0xA1
-#define TIMER3_PRELOAD_HIGH      0x3C
-#define TIMER3_PRELOAD_LOW       0xB0
+    if (error > 0) {
+        duty = ((uint32_t)error * 10000u + 511u) / 1023u;
 
-#define DIGIT_SELECT_PINS_MASK       0x38
-#define DIGIT_SELECT_INACTIVE_LEVEL  0x00
+        if (duty < 250u) {
+            duty = 250u;
+        }
 
-#define ANALOG_INPUT_PINS_MASK  0x07
-#define COMPARATORS_OFF         0x07
-#define ADCON1_AN0_TO_AN2_ANALOG 0x0C
-#define ADCON2_RIGHT_16TAD_FOSC8 0xB1
-#define ADCON0_ADON_MASK        0x01
-#define ADCON0_GO_MASK          0x02
-#define ADCON0_CHANNEL_SHIFT    2
+        if (duty > 1000u) {
+            duty = 1000u;
+        }
 
-#define ADC_CHANNEL_SET_POINT   0
-#define ADC_CHANNEL_COOLING     1
-#define ADC_CHANNEL_TEMPERATURE 2
+        return (uint16_t)duty;
+    }
 
-#define ADC_MAX_COUNT           1023UL
-#define SET_POINT_FULL_SCALE_X10     1000U
-#define COOLING_FULL_SCALE_PERCENT   100U
-#define TEMPERATURE_FULL_SCALE_X10   5000U
+    if ((int32_t)error * 100 < -(int32_t)hs * 1023) {
+        return 0u;
+    }
 
-#define AUTO_COOL_MIN_PERCENT    25
-#define AUTO_COOL_MAX_PERCENT    100
-#define HYSTERESIS_STEP_X10      10
+    return previous;
+}
 
-#define LCD_DATA_LAT     LATD
-#define LCD_DATA_TRIS    TRISD
-#define LCD_ENABLE_LAT   LATEbits.LATE1
-#define LCD_RS_LAT       LATEbits.LATE2
-#define LCD_CONTROL_TRIS_MASK  0x16
+static uint8_t heating_required(uint8_t selected_mode, uint16_t sp,
+                                uint16_t room, uint8_t hs) {
+    int16_t error = (int16_t)((int16_t)room * 5 - (int16_t)sp);
 
-#define LCD_RS_COMMAND   0
-#define LCD_RS_DATA      1
+    return (uint8_t)(
+        selected_mode == MODE_AUTO &&
+        (int32_t)error * 100 < -(int32_t)hs * 1023
+    );
+}
 
-#define LCD_CMD_FUNCTION_8BIT_2LINE  0x38
-#define LCD_CMD_DISPLAY_OFF          0x08
-#define LCD_CMD_DISPLAY_ON           0x0C
-#define LCD_CMD_ENTRY_INCREMENT      0x06
-#define LCD_CMD_CLEAR                0x01
-#define LCD_CMD_SET_DDRAM            0x80
+static void timer3_reload(void) {
+    TMR3H = 0x9Eu;
+    TMR3L = 0x58u;
+}
 
-#define LCD_ROW0_OFFSET  0x00
-#define LCD_ROW1_OFFSET  0x40
-#define LCD_ROW2_OFFSET  0x10
-#define LCD_ROW3_OFFSET  0x50
-
-#define DISPLAY_BLANK_MS    80
-#define DISPLAY_VISIBLE_MS  250
-
-#define BUTTON_SERVICE_SLICE_MS      5
-#define BUTTON_RELEASE_STABLE_SLICES 4
-#define DISPLAY_BLANK_SLICES         (DISPLAY_BLANK_MS / BUTTON_SERVICE_SLICE_MS)
-#define DISPLAY_VISIBLE_SLICES       (DISPLAY_VISIBLE_MS / BUTTON_SERVICE_SLICE_MS)
-
-#define BUTTON_PINS_MASK         0x05
-#define BUTTON_INT0_PIN          PORTBbits.RB0
-#define BUTTON_INT2_PIN          PORTBbits.RB2
-#define INTCON_GLOBAL_ENABLE_MASK 0xC0
-
-#define HYSTERESIS_MAX   2
-#define MODE_OFF         0
-#define MODE_HEAT        1
-#define MODE_COOL        2
-#define MODE_AUTO_COOL   3
-
-volatile unsigned int raw_set_point;
-volatile unsigned int raw_cooling;
-volatile unsigned int raw_temperature;
-volatile unsigned int set_point_x10;
-volatile unsigned int cooling_percent;
-volatile unsigned int room_temperature_x10;
-volatile unsigned char applied_cooling_percent;
-volatile unsigned char hysteresis_setting;
-volatile unsigned char operating_mode;
-volatile unsigned char heater_toggle_enable;
-
-static unsigned char int0_release_count;
-static unsigned char int2_release_count;
-static unsigned char previous_mode;
-static unsigned char auto_cooling_percent;
-
-void __interrupt() interrupt_handler(void)
-{
-    if (INTCONbits.INT0IE && INTCONbits.INT0IF)
-    {
+void __interrupt() interrupt_handler(void) {
+    if (INTCONbits.INT0IE && INTCONbits.INT0IF) {
         INTCONbits.INT0IE = 0;
         INTCONbits.INT0IF = 0;
-        if (hysteresis_setting >= HYSTERESIS_MAX)
-        {
-            hysteresis_setting = 0;
-        }
-        else
-        {
-            hysteresis_setting++;
-        }
+
+        hysteresis = (hysteresis == 2u)
+            ? 0u
+            : (uint8_t)(hysteresis + 1u);
     }
 
-    if (INTCON3bits.INT2IE && INTCON3bits.INT2IF)
-    {
+    if (INTCON3bits.INT2IE && INTCON3bits.INT2IF) {
         INTCON3bits.INT2IE = 0;
         INTCON3bits.INT2IF = 0;
-        if (operating_mode >= MODE_AUTO_COOL)
-        {
-            operating_mode = MODE_OFF;
-        }
-        else
-        {
-            operating_mode++;
-        }
+
+        mode = (uint8_t)((mode + 1u) & 3u);
     }
 
-    if (PIE2bits.TMR3IE && PIR2bits.TMR3IF)
-    {
-        TMR3H = TIMER3_PRELOAD_HIGH;
-        TMR3L = TIMER3_PRELOAD_LOW;
+    if (PIE2bits.TMR3IE && PIR2bits.TMR3IF) {
+        timer3_reload();
         PIR2bits.TMR3IF = 0;
-        if (heater_toggle_enable && operating_mode == MODE_AUTO_COOL)
-        {
-            HEATER_LAT = !HEATER_LAT;
+
+        if (mode == MODE_AUTO && auto_heat) {
+            LATCbits.LATC5 = !LATCbits.LATC5;
         }
     }
 }
 
-static void initialize_outputs(void)
-{
-    COOLER_LAT = OUTPUT_OFF;
-    HEATER_LAT = OUTPUT_OFF;
-    HEATER_TRIS = PIN_AS_OUTPUT;
+static uint16_t adc_read(uint8_t channel) {
+    ADCON0bits.CHS = channel;
+    __delay_us(20);
+
+    return (uint16_t)read_adc_raw_no_lib(channel);
 }
 
-static void initialize_digit_selects(void)
-{
-    LATA = (unsigned char)((LATA & ~DIGIT_SELECT_PINS_MASK) | DIGIT_SELECT_INACTIVE_LEVEL);
-    TRISA = TRISA & (unsigned char)~DIGIT_SELECT_PINS_MASK;
+static void three_digits(char *text, uint16_t value) {
+    text[0] = (char)('0' + value / 100u);
+    text[1] = (char)('0' + (value / 10u) % 10u);
+    text[2] = (char)('0' + value % 10u);
 }
 
-static void initialize_adc(void)
-{
-    TRISA = TRISA | ANALOG_INPUT_PINS_MASK;
-    CMCON = COMPARATORS_OFF;
-    ADCON1 = ADCON1_AN0_TO_AN2_ANALOG;
-    ADCON2 = ADCON2_RIGHT_16TAD_FOSC8;
-    ADCON0 = ADCON0_ADON_MASK;
+static void temperature_text(char *text, uint16_t tenths) {
+    three_digits(text, (uint16_t)(tenths / 10u));
+
+    text[3] = '.';
+    text[4] = (char)('0' + tenths % 10u);
 }
 
-static void set_cooling_duty(unsigned int percent)
-{
-    unsigned int duty_counts;
-
-    if (percent > PWM_MAX_PERCENT)
-    {
-        percent = PWM_MAX_PERCENT;
-    }
-
-    duty_counts = percent * PWM_COUNTS_PER_PERCENT;
-    CCPR1L = (unsigned char)(duty_counts >> 2);
-    CCP1CON = (unsigned char)(PWM_CCP1CON_MODE |
-                              ((duty_counts & PWM_LOW_BITS_MASK) << PWM_LOW_BITS_SHIFT));
-    applied_cooling_percent = (unsigned char)percent;
-}
-
-static void initialize_pwm(void)
-{
-    COOLER_TRIS = PIN_AS_INPUT;
-    COOLER_LAT = OUTPUT_OFF;
-
-    T2CON = 0x00;
-    PR2 = PWM_PR2_VALUE;
-    TMR2 = 0;
-    PIR1bits.TMR2IF = 0;
-    PIE1bits.TMR2IE = 0;
-
-    set_cooling_duty(0);
-    T2CON = PWM_T2CON_RUN;
-
-    while (!PIR1bits.TMR2IF)
-    {
-    }
-    PIR1bits.TMR2IF = 0;
-
-    COOLER_TRIS = PIN_AS_OUTPUT;
-}
-
-static void initialize_timer3(void)
-{
-    heater_toggle_enable = 0;
-
-    PIE2bits.TMR3IE = 0;
-    T3CON = TIMER3_T3CON_STOPPED;
-    TMR3H = TIMER3_PRELOAD_HIGH;
-    TMR3L = TIMER3_PRELOAD_LOW;
-    PIR2bits.TMR3IF = 0;
-}
-
-static void enable_timer3(void)
-{
-    TMR3H = TIMER3_PRELOAD_HIGH;
-    TMR3L = TIMER3_PRELOAD_LOW;
-    PIR2bits.TMR3IF = 0;
-    PIE2bits.TMR3IE = 1;
-    T3CON = TIMER3_T3CON_RUNNING;
-}
-
-static void set_heater_output(unsigned char level)
-{
-    if (HEATER_LAT != level)
-    {
-        HEATER_LAT = level;
-    }
-}
-
-static void stop_heater(void)
-{
-    heater_toggle_enable = 0;
-    set_heater_output(OUTPUT_OFF);
-}
-
-static void set_cooling_target(unsigned int target_percent)
-{
-    if (target_percent == applied_cooling_percent)
-    {
-        return;
-    }
-
-    set_cooling_duty(target_percent);
-
-    if (target_percent == 0)
-    {
-        PIR1bits.TMR2IF = 0;
-        while (!PIR1bits.TMR2IF)
-        {
-        }
-    }
-}
-
-static void apply_auto_cool(void)
-{
-    int room_x10 = (int)room_temperature_x10;
-    int set_x10 = (int)set_point_x10;
-    int cool_error_x10 = room_x10 - set_x10;
-    int heat_threshold_x10 = set_x10 - (int)hysteresis_setting * HYSTERESIS_STEP_X10;
-
-    if (cool_error_x10 > 0)
-    {
-        stop_heater();
-        if (cool_error_x10 < AUTO_COOL_MIN_PERCENT)
-        {
-            auto_cooling_percent = AUTO_COOL_MIN_PERCENT;
-        }
-        else if (cool_error_x10 > AUTO_COOL_MAX_PERCENT)
-        {
-            auto_cooling_percent = AUTO_COOL_MAX_PERCENT;
-        }
-        else
-        {
-            auto_cooling_percent = (unsigned char)cool_error_x10;
-        }
-        set_cooling_target(auto_cooling_percent);
-    }
-    else if (room_x10 < heat_threshold_x10)
-    {
-        auto_cooling_percent = 0;
-        set_cooling_target(0);
-        if (!heater_toggle_enable)
-        {
-            set_heater_output(OUTPUT_OFF);
-            heater_toggle_enable = 1;
-        }
-    }
-    else
-    {
-        stop_heater();
-        set_cooling_target(auto_cooling_percent);
-    }
-}
-
-static unsigned char apply_operating_mode(void)
-{
-    unsigned char mode = operating_mode;
-
-    if (mode == MODE_AUTO_COOL)
-    {
-        if (previous_mode != MODE_AUTO_COOL)
-        {
-            auto_cooling_percent = 0;
-        }
-        apply_auto_cool();
-    }
-    else if (mode == MODE_HEAT)
-    {
-        heater_toggle_enable = 0;
-        set_cooling_target(0);
-        set_heater_output(OUTPUT_ON);
-    }
-    else
-    {
-        stop_heater();
-        if (mode == MODE_COOL)
-        {
-            set_cooling_target(cooling_percent);
-        }
-        else
-        {
-            set_cooling_target(0);
-        }
-    }
-
-    previous_mode = mode;
-    return mode;
-}
-
-static void initialize_buttons(void)
-{
-    hysteresis_setting = 0;
-    operating_mode = MODE_OFF;
-    previous_mode = MODE_OFF;
-    auto_cooling_percent = 0;
-    int0_release_count = 0;
-    int2_release_count = 0;
-
-    RCONbits.IPEN = 0;
-    TRISB = TRISB | BUTTON_PINS_MASK;
-    INTCON2bits.INTEDG0 = 0;
-    INTCON2bits.INTEDG2 = 0;
-    INTCONbits.INT0IE = 0;
-    INTCON3bits.INT2IE = 0;
-    INTCONbits.INT0IF = 0;
-    INTCON3bits.INT2IF = 0;
-}
-
-static void enable_button_interrupts(void)
-{
-    INTCONbits.INT0IF = 0;
-    INTCON3bits.INT2IF = 0;
-    INTCONbits.INT0IE = 1;
-    INTCON3bits.INT2IE = 1;
-    INTCON = INTCON | INTCON_GLOBAL_ENABLE_MASK;
-}
-
-static void service_button_rearm(void)
-{
-    if (!INTCONbits.INT0IE)
-    {
-        if (BUTTON_INT0_PIN)
-        {
-            int0_release_count++;
-            if (int0_release_count >= BUTTON_RELEASE_STABLE_SLICES)
-            {
-                int0_release_count = 0;
-                INTCONbits.INT0IF = 0;
-                INTCONbits.INT0IE = 1;
-            }
-        }
-        else
-        {
-            int0_release_count = 0;
-        }
-    }
-
-    if (!INTCON3bits.INT2IE)
-    {
-        if (BUTTON_INT2_PIN)
-        {
-            int2_release_count++;
-            if (int2_release_count >= BUTTON_RELEASE_STABLE_SLICES)
-            {
-                int2_release_count = 0;
-                INTCON3bits.INT2IF = 0;
-                INTCON3bits.INT2IE = 1;
-            }
-        }
-        else
-        {
-            int2_release_count = 0;
-        }
-    }
-}
-
-static void wait_with_button_service(unsigned char slices)
-{
-    while (slices > 0)
-    {
-        __delay_ms(BUTTON_SERVICE_SLICE_MS);
-        service_button_rearm();
-        apply_operating_mode();
-        slices--;
-    }
-}
-
-static unsigned int read_adc_channel(unsigned char channel)
-{
-    ADCON0 = (unsigned char)((channel << ADCON0_CHANNEL_SHIFT) | ADCON0_ADON_MASK);
-    ADCON0 = ADCON0 | ADCON0_GO_MASK;
-
-    while (ADCON0 & ADCON0_GO_MASK)
-    {
-    }
-
-    return ADRES;
-}
-
-static unsigned int scale_adc_result(unsigned int raw, unsigned int full_scale)
-{
-    return (unsigned int)(((unsigned long)raw * full_scale + ADC_MAX_COUNT / 2) / ADC_MAX_COUNT);
-}
-
-static void lcd_send_byte(unsigned char register_select, unsigned char value)
-{
-    LCD_RS_LAT = register_select;
-    LCD_DATA_LAT = value;
-    LCD_ENABLE_LAT = 1;
-    __delay_us(2);
-    LCD_ENABLE_LAT = 0;
-    LCD_DATA_LAT = 0x00;
-    __delay_us(50);
-}
-
-static void lcd_write_command(unsigned char command)
-{
-    lcd_send_byte(LCD_RS_COMMAND, command);
-}
-
-static void lcd_write_char(char character)
-{
-    lcd_send_byte(LCD_RS_DATA, (unsigned char)character);
-}
-
-static void lcd_write_string(const char *text)
-{
-    while (*text != '\0')
-    {
-        lcd_write_char(*text);
-        text++;
-    }
-}
-
-static void lcd_set_cursor(unsigned char row, unsigned char column)
-{
-    static const unsigned char row_offsets[4] =
-    {
-        LCD_ROW0_OFFSET, LCD_ROW1_OFFSET, LCD_ROW2_OFFSET, LCD_ROW3_OFFSET
+static void display(uint16_t sp, uint16_t room, uint8_t selected_mode,
+                    uint8_t hs, uint16_t duty) {
+    static const char names[4][9] = {
+        "OFF     ",
+        "HEAT    ",
+        "COOL    ",
+        "AUTOCOOL"
     };
 
-    lcd_write_command((unsigned char)(LCD_CMD_SET_DDRAM | (row_offsets[row] + column)));
-}
+    char rows[4][17] = {
+        "RT: 000.0C  H C ",
+        "SP: 000.0C  N N ",
+        "HS: 0           ",
+        "MD:             "
+    };
 
-static void lcd_clear(void)
-{
-    lcd_write_command(LCD_CMD_CLEAR);
-    __delay_ms(2);
-}
+    uint8_t row;
+    uint8_t column;
 
-static void initialize_lcd(void)
-{
-    LCD_ENABLE_LAT = 0;
-    LCD_RS_LAT = LCD_RS_COMMAND;
-    LCD_DATA_LAT = 0x00;
-    TRISE = TRISE & (unsigned char)~LCD_CONTROL_TRIS_MASK;
-    LCD_DATA_TRIS = 0x00;
+    temperature_text(
+        &rows[0][4],
+        (uint16_t)(((uint32_t)room * 5000u + 511u) / 1023u)
+    );
 
-    __delay_ms(40);
-    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
-    __delay_ms(5);
-    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
-    __delay_ms(1);
-    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
-    __delay_ms(1);
-    lcd_write_command(LCD_CMD_FUNCTION_8BIT_2LINE);
-    lcd_write_command(LCD_CMD_DISPLAY_OFF);
-    lcd_clear();
-    lcd_write_command(LCD_CMD_ENTRY_INCREMENT);
-    lcd_write_command(LCD_CMD_DISPLAY_ON);
-}
+    temperature_text(
+        &rows[1][4],
+        (uint16_t)(((uint32_t)sp * 1000u + 511u) / 1023u)
+    );
 
-static void lcd_write_tenths(unsigned int value_x10)
-{
-    unsigned int whole = value_x10 / 10;
+    for (row = 0u; row < 2u; ++row) {
+        if (rows[row][4] == '0') {
+            rows[row][4] = ' ';
 
-    lcd_write_char(' ');
-    lcd_write_char(whole >= 100 ? (char)('0' + whole / 100) : ' ');
-    lcd_write_char(whole >= 10 ? (char)('0' + (whole / 10) % 10) : ' ');
-    lcd_write_char((char)('0' + whole % 10));
-    lcd_write_char('.');
-    lcd_write_char((char)('0' + value_x10 % 10));
-}
+            if (rows[row][5] == '0') {
+                rows[row][5] = ' ';
+            }
+        }
+    }
 
-static char status_character(unsigned char output_level)
-{
-    return output_level ? 'Y' : 'N';
-}
+    rows[1][12] = LATCbits.LATC5 ? 'Y' : 'N';
+    rows[1][14] = duty > 0u ? 'Y' : 'N';
+    rows[2][4] = (char)('0' + hs);
 
-static const char *mode_text(unsigned char mode)
-{
-    switch (mode)
-    {
-        case MODE_HEAT:
-            return "MD: HEAT        ";
-        case MODE_COOL:
-            return "MD: COOL        ";
-        case MODE_AUTO_COOL:
-            return "MD: AUTO COOL   ";
-        default:
-            return "MD: OFF         ";
+    for (column = 0u; column < 8u; ++column) {
+        rows[3][4u + column] = names[selected_mode][column];
+    }
+
+    lcd_putc('\f');
+
+    for (row = 0u; row < 4u; ++row) {
+        lcd_gotoxy(1u, (uint8_t)(row + 1u));
+
+        for (column = 0u; column < 16u; ++column) {
+            lcd_putc(rows[row][column]);
+        }
     }
 }
 
-static void update_display(unsigned int room_x10, unsigned int set_x10,
-                           unsigned char hysteresis, unsigned char mode)
-{
-    lcd_set_cursor(0, 0);
-    lcd_write_string("RT:");
-    lcd_write_tenths(room_x10);
-    lcd_write_string("C   H C");
+static void release_buttons(void) {
+    static uint8_t hs_release = 0u;
+    static uint8_t mode_release = 0u;
 
-    lcd_set_cursor(1, 0);
-    lcd_write_string("SP:");
-    lcd_write_tenths(set_x10);
-    lcd_write_string("C   ");
-    lcd_write_char(status_character(HEATER_LAT));
-    lcd_write_char(' ');
-    lcd_write_char(status_character(applied_cooling_percent > 0));
+    if (!INTCONbits.INT0IE) {
+        hs_release = PORTBbits.RB0
+            ? (uint8_t)(hs_release + 1u)
+            : 0u;
 
-    lcd_set_cursor(2, 0);
-    lcd_write_string("HS : ");
-    lcd_write_char((char)('0' + hysteresis));
-    lcd_write_string("          ");
+        if (hs_release >= BUTTON_RELEASE_SAMPLES) {
+            hs_release = 0u;
+            INTCONbits.INT0IF = 0;
+            INTCONbits.INT0IE = 1;
+        }
+    }
 
-    lcd_set_cursor(3, 0);
-    lcd_write_string(mode_text(mode));
+    if (!INTCON3bits.INT2IE) {
+        mode_release = PORTBbits.RB2
+            ? (uint8_t)(mode_release + 1u)
+            : 0u;
+
+        if (mode_release >= BUTTON_RELEASE_SAMPLES) {
+            mode_release = 0u;
+            INTCON3bits.INT2IF = 0;
+            INTCON3bits.INT2IE = 1;
+        }
+    }
 }
 
-void main(void)
-{
-    unsigned char displayed_mode;
+static void initialize(void) {
+    INTCON = 0u;
+    INTCON3 = 0u;
+    PIE1 = 0u;
+    PIE2 = 0u;
 
-    initialize_outputs();
-    initialize_digit_selects();
-    initialize_adc();
-    initialize_pwm();
-    initialize_timer3();
-    initialize_buttons();
-    initialize_lcd();
-    enable_timer3();
-    enable_button_interrupts();
+    RCONbits.IPEN = 0;
+    OSCCONbits.SCS = 0u;
 
-    while (1)
-    {
-        raw_set_point = read_adc_channel(ADC_CHANNEL_SET_POINT);
-        raw_cooling = read_adc_channel(ADC_CHANNEL_COOLING);
-        raw_temperature = read_adc_channel(ADC_CHANNEL_TEMPERATURE);
+    CMCON = 7u;
+    CVRCON = 0u;
 
-        set_point_x10 = scale_adc_result(raw_set_point, SET_POINT_FULL_SCALE_X10);
-        cooling_percent = scale_adc_result(raw_cooling, COOLING_FULL_SCALE_PERCENT);
-        room_temperature_x10 = scale_adc_result(raw_temperature, TEMPERATURE_FULL_SCALE_X10);
+    ADCON1 = 0x0Cu;
+    init_adc_no_lib();
 
-        lcd_clear();
-        wait_with_button_service(DISPLAY_BLANK_SLICES);
-        displayed_mode = apply_operating_mode();
-        update_display(room_temperature_x10, set_point_x10, hysteresis_setting, displayed_mode);
-        wait_with_button_service(DISPLAY_VISIBLE_SLICES);
+    LATA = 0u;
+    LATB = 0u;
+    LATC = 0u;
+    LATD = 0u;
+    LATE = 0u;
+
+    TRISA = 0xFFu;
+    TRISB = 0xFFu;
+    TRISC = 0xDBu;
+    TRISD = 0u;
+    TRISE = 0u;
+
+    INTCON2bits.RBPU = 0;
+    INTCON2bits.INTEDG0 = 0;
+    INTCON2bits.INTEDG2 = 0;
+
+    T0CON = 0u;
+    T1CON = 0u;
+
+    CCP2CON = 0u;
+    ECCP1AS = 0u;
+    PWM1CON = 0u;
+
+    CCPR1L = 0u;
+    CCP1CON = 0x0Cu;
+
+    PR2 = 249u;
+    TMR2 = 0u;
+    T2CON = 0x05u;
+
+    mode = MODE_OFF;
+    hysteresis = 0u;
+    auto_heat = 0u;
+
+    T3CON = 0xB0u;
+    timer3_reload();
+    PIR2bits.TMR3IF = 0;
+
+    lcd_init();
+
+    INTCONbits.INT0IF = 0;
+    INTCON3bits.INT2IF = 0;
+
+    INTCONbits.INT0IE = 1;
+    INTCON3bits.INT2IE = 1;
+    PIE2bits.TMR3IE = 1;
+
+    T3CONbits.TMR3ON = 1;
+
+    INTCONbits.PEIE = 1;
+    INTCONbits.GIE = 1;
+}
+
+void main(void) {
+    uint16_t sp;
+    uint16_t room;
+    uint16_t manual;
+
+    uint16_t duty = 0u;
+    uint16_t next_duty;
+
+    uint8_t selected_mode;
+    uint8_t hs;
+    uint8_t heat;
+
+    uint8_t last_mode = MODE_OFF;
+
+    uint8_t display_divider = 100u;
+    uint8_t display_mode = 255u;
+    uint8_t display_hs = 255u;
+
+    initialize();
+
+    for (;;) {
+        sp = adc_read(0u);
+        manual = adc_read(1u);
+        room = adc_read(2u);
+
+        selected_mode = mode;
+        hs = hysteresis;
+
+        next_duty = requested_duty(
+            selected_mode,
+            sp,
+            room,
+            manual,
+            hs,
+            selected_mode == last_mode ? duty : 0u
+        );
+
+        heat = heating_required(selected_mode, sp, room, hs);
+
+        INTCONbits.GIE = 0;
+
+        if (selected_mode == mode && hs == hysteresis) {
+            if (heat != auto_heat) {
+                auto_heat = heat;
+                LATCbits.LATC5 = 0;
+
+                T3CONbits.TMR3ON = 0;
+                timer3_reload();
+                PIR2bits.TMR3IF = 0;
+                T3CONbits.TMR3ON = 1;
+            }
+
+            if (selected_mode == MODE_HEAT) {
+                LATCbits.LATC5 = 1;
+            } else if (!heat) {
+                LATCbits.LATC5 = 0;
+            }
+
+            if (next_duty != duty) {
+                CCPR1L = (uint8_t)(next_duty >> 2);
+
+                CCP1CON = (uint8_t)(
+                    0x0Cu | ((next_duty & 3u) << 4)
+                );
+            }
+
+            duty = next_duty;
+            last_mode = selected_mode;
+        }
+
+        INTCONbits.GIE = 1;
+
+        release_buttons();
+
+        if (selected_mode == mode && hs == hysteresis &&
+            (display_divider >= 100u ||
+             selected_mode != display_mode ||
+             hs != display_hs)) {
+            display(sp, room, selected_mode, hs, duty);
+
+            display_divider = 0u;
+            display_mode = selected_mode;
+            display_hs = hs;
+        }
+
+        ++display_divider;
+        __delay_ms(1);
     }
 }

@@ -3,5 +3,5 @@
 **/debug/
 **/.generated_files/
 **/nbproject/private/
-**/nbproject/Makefile-*
-**/nbproject/Package-*
+**/nbproject/Makefile-*.mk
+**/nbproject/Package-*.bash
