@@ -22,6 +22,7 @@
 #define COOLER_TRIS  TRISCbits.TRISC2
 
 #define OUTPUT_OFF   0
+#define OUTPUT_ON    1
 #define PIN_AS_OUTPUT 0
 #define PIN_AS_INPUT  1
 
@@ -57,6 +58,10 @@
 #define SET_POINT_FULL_SCALE_X10     1000U
 #define COOLING_FULL_SCALE_PERCENT   100U
 #define TEMPERATURE_FULL_SCALE_X10   5000U
+
+#define AUTO_COOL_MIN_PERCENT    25
+#define AUTO_COOL_MAX_PERCENT    100
+#define HYSTERESIS_STEP_X10      10
 
 #define LCD_DATA_LAT     LATD
 #define LCD_DATA_TRIS    TRISD
@@ -111,6 +116,8 @@ volatile unsigned char heater_toggle_enable;
 
 static unsigned char int0_release_count;
 static unsigned char int2_release_count;
+static unsigned char previous_mode;
+static unsigned char auto_cooling_percent;
 
 void __interrupt() interrupt_handler(void)
 {
@@ -234,23 +241,120 @@ static void enable_timer3(void)
     T3CON = TIMER3_T3CON_RUNNING;
 }
 
-static void apply_heater_gate(unsigned char requested)
+static void set_heater_output(unsigned char level)
 {
-    if (requested)
+    if (HEATER_LAT != level)
     {
-        heater_toggle_enable = 1;
+        HEATER_LAT = level;
+    }
+}
+
+static void stop_heater(void)
+{
+    heater_toggle_enable = 0;
+    set_heater_output(OUTPUT_OFF);
+}
+
+static void set_cooling_target(unsigned int target_percent)
+{
+    if (target_percent == applied_cooling_percent)
+    {
+        return;
+    }
+
+    set_cooling_duty(target_percent);
+
+    if (target_percent == 0)
+    {
+        PIR1bits.TMR2IF = 0;
+        while (!PIR1bits.TMR2IF)
+        {
+        }
+    }
+}
+
+static void apply_auto_cool(void)
+{
+    int room_x10 = (int)room_temperature_x10;
+    int set_x10 = (int)set_point_x10;
+    int cool_error_x10 = room_x10 - set_x10;
+    int heat_threshold_x10 = set_x10 - (int)hysteresis_setting * HYSTERESIS_STEP_X10;
+
+    if (cool_error_x10 > 0)
+    {
+        stop_heater();
+        if (cool_error_x10 < AUTO_COOL_MIN_PERCENT)
+        {
+            auto_cooling_percent = AUTO_COOL_MIN_PERCENT;
+        }
+        else if (cool_error_x10 > AUTO_COOL_MAX_PERCENT)
+        {
+            auto_cooling_percent = AUTO_COOL_MAX_PERCENT;
+        }
+        else
+        {
+            auto_cooling_percent = (unsigned char)cool_error_x10;
+        }
+        set_cooling_target(auto_cooling_percent);
+    }
+    else if (room_x10 < heat_threshold_x10)
+    {
+        auto_cooling_percent = 0;
+        set_cooling_target(0);
+        if (!heater_toggle_enable)
+        {
+            set_heater_output(OUTPUT_OFF);
+            heater_toggle_enable = 1;
+        }
     }
     else
     {
-        heater_toggle_enable = 0;
-        HEATER_LAT = OUTPUT_OFF;
+        stop_heater();
+        set_cooling_target(auto_cooling_percent);
     }
+}
+
+static unsigned char apply_operating_mode(void)
+{
+    unsigned char mode = operating_mode;
+
+    if (mode == MODE_AUTO_COOL)
+    {
+        if (previous_mode != MODE_AUTO_COOL)
+        {
+            auto_cooling_percent = 0;
+        }
+        apply_auto_cool();
+    }
+    else if (mode == MODE_HEAT)
+    {
+        heater_toggle_enable = 0;
+        set_cooling_target(0);
+        set_heater_output(OUTPUT_ON);
+    }
+    else
+    {
+        stop_heater();
+        if (mode == MODE_COOL)
+        {
+            set_cooling_target(cooling_percent);
+        }
+        else
+        {
+            set_cooling_target(0);
+        }
+    }
+
+    previous_mode = mode;
+    return mode;
 }
 
 static void initialize_buttons(void)
 {
     hysteresis_setting = 0;
     operating_mode = MODE_OFF;
+    previous_mode = MODE_OFF;
+    auto_cooling_percent = 0;
     int0_release_count = 0;
     int2_release_count = 0;
 
@@ -318,6 +422,7 @@ static void wait_with_button_service(unsigned char slices)
     {
         __delay_ms(BUTTON_SERVICE_SLICE_MS);
         service_button_rearm();
+        apply_operating_mode();
         slices--;
     }
 }
@@ -466,6 +571,8 @@ static void update_display(unsigned int room_x10, unsigned int set_x10,
 
 void main(void)
 {
+    unsigned char displayed_mode;
+
     initialize_outputs();
     initialize_digit_selects();
     initialize_adc();
@@ -486,11 +593,10 @@ void main(void)
         cooling_percent = scale_adc_result(raw_cooling, COOLING_FULL_SCALE_PERCENT);
         room_temperature_x10 = scale_adc_result(raw_temperature, TEMPERATURE_FULL_SCALE_X10);
 
-        apply_heater_gate(0);
-
         lcd_clear();
         wait_with_button_service(DISPLAY_BLANK_SLICES);
-        update_display(room_temperature_x10, set_point_x10, hysteresis_setting, operating_mode);
+        displayed_mode = apply_operating_mode();
+        update_display(room_temperature_x10, set_point_x10, hysteresis_setting, displayed_mode);
         wait_with_button_service(DISPLAY_VISIBLE_SLICES);
     }
 }
